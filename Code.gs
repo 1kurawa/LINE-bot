@@ -14,7 +14,13 @@ const CONFIG = {
   COOLDOWN_SECONDS: 2,       // 連打防止クールダウン（秒）
   BUSY_TTL_SECONDS: 120,     // 同一ユーザーの処理中フラグの有効期間（秒）。異常終了時の自動解除用
 
+  // 案内文を変更したら、この日付も変える。変えると、全員に同意を取り直す
+  CONSENT_VERSION: '2026-12-14',
+  // 案内文の「削除の依頼先」に表示する文。運用に合わせて書き換える
+  CONTACT_LABEL: '紹介ツイートのアカウントへのDM',
+
   SHEETS: {
+    CONSENTS: 'Consents',
     PERSONAS: 'Personas',
     SESSIONS: 'Sessions',
     LOGS: 'ConversationLogs',
@@ -56,6 +62,15 @@ const RESET_WORDS = [
   'もう一回',
   'スタート',
   '最初から'
+];
+
+const CONSENT_AGREE_WORDS = [
+  '✅ 同意して始める',
+  '同意して始める'
+];
+
+const CONSENT_DECLINE_WORDS = [
+  '同意しない'
 ];
 
 const SHORT_BACKCHANNELS = [
@@ -158,14 +173,40 @@ function doPost(e) {
 
     try {
       if (event.type === 'follow') {
-        const session = startSession(userId);
-        replyLineMessage_(replyToken, [buildOpeningMessage_(session.reply)]);
+        if (hasConsent_(userId)) {
+          const session = startSession(userId);
+          replyLineMessage_(replyToken, [buildOpeningMessage_(session.reply)]);
+        } else {
+          replyLineMessage_(replyToken, buildConsentMessages_());
+        }
         return;
       }
 
       if (event.type === 'message' && event.message.type === 'text') {
         const text = String(event.message.text || '').trim();
         if (!text) return;
+
+        // 同意の確認。同意前の発言は、保存も、AIへの送信もしない
+        if (CONSENT_DECLINE_WORDS.indexOf(text) !== -1) {
+          replyLineMessage_(replyToken, [{
+            type: 'text',
+            text: 'わかりました。同意がないと使えないので、ここで終わります。会話の内容は何も保存していません。\n気が変わったら、いつでも「同意して始める」と送ってください。'
+          }]);
+          return;
+        }
+        if (CONSENT_AGREE_WORDS.indexOf(text) !== -1) {
+          recordConsent_(userId);
+          const session = startSession(userId);
+          replyLineMessage_(replyToken, [
+            { type: 'text', text: '同意を受け取りました。ありがとう！' },
+            buildOpeningMessage_(session.reply)
+          ]);
+          return;
+        }
+        if (!hasConsent_(userId)) {
+          replyLineMessage_(replyToken, buildConsentMessages_());
+          return;
+        }
 
         // ①「べつの話題ではじめる／スタート」系コマンド（API消費ゼロ）
         if (RESET_WORDS.indexOf(text) !== -1) {
@@ -278,6 +319,99 @@ function acquireUserBusy_(userId) {
 
 function releaseUserBusy_(userId) {
   CacheService.getScriptCache().remove('busy_' + userId);
+}
+
+/**
+ * ============================================================
+ * 利用前の同意（案内文・同意ボタン・同意の記録）
+ * ============================================================
+ */
+function buildConsentNoticeText_() {
+  return [
+    '【はじめる前に読んでください】',
+    'このBotは試作版です。使う前に、次の内容を確認してください。',
+    '',
+    '■ 保存する内容',
+    '・あなたが送ったメッセージ',
+    '・Botの返事',
+    '・最後に送る感想',
+    '・LINEのユーザーID（LINEの名前やアイコンは取得しません）',
+    '',
+    '■ 使う目的',
+    'Botの改善にだけ使います。',
+    '',
+    '■ 見る人',
+    '作成者だけです。',
+    '',
+    '■ Googleへの送信',
+    '返事を作るために、あなたのメッセージをGoogleのAI（Gemini API）へ送ります。取り扱いはGoogleの規約に従います。',
+    '',
+    '■ 書かないでください',
+    '名前、住所、電話番号、学校名、勤務先など、個人が特定される情報は書かないでください。',
+    '',
+    '■ 対象年齢',
+    '13歳以上の方向けです。',
+    '',
+    '■ 保存した内容の削除',
+    '削除したいときは、' + CONFIG.CONTACT_LABEL + 'で連絡してください。',
+    '',
+    '■ つらいときは',
+    '話していて気持ちが重くなったら、専門の窓口に相談してください。',
+    'よりそいホットライン 0120-279-338（24時間・無料）'
+  ].join('\n');
+}
+
+function buildConsentMessages_() {
+  return [
+    { type: 'text', text: buildConsentNoticeText_() },
+    {
+      type: 'text',
+      text: '上の内容に同意して、はじめますか？',
+      quickReply: {
+        items: [
+          { type: 'action', action: { type: 'message', label: '✅ 同意して始める', text: '✅ 同意して始める' } },
+          { type: 'action', action: { type: 'message', label: '同意しない', text: '同意しない' } }
+        ]
+      }
+    }
+  ];
+}
+
+function getConsentSheet_() {
+  const ss = getSpreadsheet_();
+  let sheet = ss.getSheetByName(CONFIG.SHEETS.CONSENTS);
+  if (!sheet) {
+    sheet = ss.insertSheet(CONFIG.SHEETS.CONSENTS);
+    sheet.appendRow(['user_id', 'consent_version', 'consented_at']);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+/** 現在の案内文のバージョンに同意済みなら true */
+function hasConsent_(userId) {
+  const sheet = getConsentSheet_();
+  const last = sheet.getLastRow();
+  if (last < 2) return false;
+  const matches = sheet.getRange(2, 1, last - 1, 1)
+    .createTextFinder(userId)
+    .matchEntireCell(true)
+    .findAll();
+  return matches.some(cell => {
+    const version = sheet.getRange(cell.getRow(), 2).getValue();
+    return String(version) === CONFIG.CONSENT_VERSION;
+  });
+}
+
+function recordConsent_(userId) {
+  if (hasConsent_(userId)) return;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    getConsentSheet_().appendRow([userId, CONFIG.CONSENT_VERSION, new Date()]);
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /**
@@ -1117,6 +1251,10 @@ function setupSheets() {
     },
     [CONFIG.SHEETS.FEEDBACKS]: {
       headers: ['feedback_id', 'session_id', 'user_id', 'persona_name', 'shown_own_words', 'feedback_text', 'created_at'],
+      rows: []
+    },
+    [CONFIG.SHEETS.CONSENTS]: {
+      headers: ['user_id', 'consent_version', 'consented_at'],
       rows: []
     }
   };
